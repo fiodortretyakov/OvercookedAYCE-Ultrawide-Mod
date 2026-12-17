@@ -10,7 +10,7 @@ using HarmonyLib;
 using MelonLoader;
 using UnityEngine;
 
-[assembly: MelonInfo(typeof(Oc2Ultrawide.UltrawideMod), "OC2 Ultrawide Fix", "1.0.0", "fiodo")]
+[assembly: MelonInfo(typeof(Oc2Ultrawide.UltrawideMod), "OC2 Ultrawide Fix", "1.3.0", "fiodo")]
 [assembly: MelonGame("Team17", "Overcooked2")]
 
 namespace Oc2Ultrawide
@@ -48,6 +48,9 @@ namespace Oc2Ultrawide
             var skipHud = _cfg.CreateEntry("SkipHudCamera", false);
             var resetAspect = _cfg.CreateEntry("ResetCameraAspect", true);
             var fixHover = _cfg.CreateEntry("FixHoverIconAspect", true);
+            var hideLetterbox = _cfg.CreateEntry("HideLetterbox", true);
+            _letterboxOn = hideLetterbox.Value;
+            _bestVisuals = _cfg.CreateEntry("BestVisuals", true).Value;
 
             _log = LoggerInstance;
             _targetW = width.Value;
@@ -61,6 +64,11 @@ namespace Oc2Ultrawide
 
             ResolveGameMembers();
             PatchSetResolution();
+            if (_bestVisuals)
+            {
+                try { PatchQuality(); }
+                catch (Exception e) { LoggerInstance.Warning("best visuals failed: " + e.GetType().Name + ": " + e.Message); }
+            }
             if (_hoverOn) HookWillRender();
             ApplyResolution();
         }
@@ -105,6 +113,92 @@ namespace Oc2Ultrawide
             }
             LoggerInstance.Msg(string.Format("SetResolution overloads patched: {0} ok, {1} failed. {2}", ok, failed,
                 ok > 0 ? "interception active" : "INTERCEPTION UNAVAILABLE - falling back to correcting after the fact"));
+
+            // 1.1.0: the camera sweep only ran for 8 s after a scene load, so a camera the game letterboxes
+            // later (level intro, camera switches) kept black side bars. Rewrite the request instead.
+            if (_forceCameraRect.Value) PatchCameraSetter("set_rect", "PrefixCameraRect");
+            if (_resetAspectOn) PatchCameraSetter("set_aspect", "PrefixCameraAspect");
+        }
+
+        // ---- 1.3.0: best visuals. Highest quality level always, plus engine extras the levels may leave low. ----
+
+        private static bool _bestVisuals = true;
+
+        private void PatchQuality()
+        {
+            LoggerInstance.Msg(string.Format("quality levels: [{0}], current {1}", string.Join(", ", QualitySettings.names), QualitySettings.GetQualityLevel()));
+            foreach (var m in typeof(QualitySettings).GetMethods(BindingFlags.Public | BindingFlags.Static).Where(x => x.Name == "SetQualityLevel"))
+            {
+                try
+                {
+                    HarmonyInstance.Patch(m, Pre("PrefixQualityLevel"), new HarmonyMethod(typeof(UltrawideMod).GetMethod("ApplyVisualExtras", BindingFlags.Public | BindingFlags.Static)));
+                    LoggerInstance.Msg("patched " + m);
+                }
+                catch (Exception e) { LoggerInstance.Warning("could not patch " + m + ": " + e.Message); }
+            }
+            int max = QualitySettings.names.Length - 1;
+            if (QualitySettings.GetQualityLevel() != max) QualitySettings.SetQualityLevel(max, true);
+            ApplyVisualExtras();
+        }
+
+        public static void PrefixQualityLevel(ref int index)
+        {
+            if (!_on || !_bestVisuals) return;
+            int max = QualitySettings.names.Length - 1;
+            if (index == max) return;
+            if (_chatty && _log != null) _log.Msg("quality level " + index + " -> " + max + " (" + QualitySettings.names[max] + ")");
+            index = max;
+        }
+
+        public static void ApplyVisualExtras()
+        {
+            if (!_on || !_bestVisuals) return;
+            QualitySettings.anisotropicFiltering = AnisotropicFiltering.ForceEnable;
+            Texture.SetGlobalAnisotropicFilteringLimits(16, 16);
+            if (QualitySettings.antiAliasing < 8) QualitySettings.antiAliasing = 8;
+            QualitySettings.shadowResolution = ShadowResolution.VeryHigh;
+            if (QualitySettings.lodBias < 2f) QualitySettings.lodBias = 2f;
+            QualitySettings.masterTextureLimit = 0;
+            QualitySettings.softParticles = true;
+            if (_chatty && _log != null)
+                _log.Msg(string.Format("visuals: level {0} '{1}', AA {2}x, aniso {3}, shadows {4} {5} dist {6}, lodBias {7}, pixel lights {8}, vSync {9}",
+                    QualitySettings.GetQualityLevel(), QualitySettings.names[QualitySettings.GetQualityLevel()], QualitySettings.antiAliasing,
+                    QualitySettings.anisotropicFiltering, QualitySettings.shadows, QualitySettings.shadowResolution, QualitySettings.shadowDistance,
+                    QualitySettings.lodBias, QualitySettings.pixelLightCount, QualitySettings.vSyncCount));
+        }
+
+        private void PatchCameraSetter(string setter, string prefix)
+        {
+            var m = typeof(Camera).GetMethod(setter, BindingFlags.Public | BindingFlags.Instance);
+            if (m == null) { LoggerInstance.Warning("Camera." + setter + " not found"); return; }
+            try { HarmonyInstance.Patch(m, Pre(prefix)); LoggerInstance.Msg("patched Camera." + setter); }
+            catch (Exception e) { LoggerInstance.Warning("could not patch Camera." + setter + ": " + e.Message); }
+        }
+
+        private static int _rectRewrites, _aspectRewrites;
+
+        public static void PrefixCameraRect(Camera __instance, ref Rect value)
+        {
+            if (!_on || __instance == null || __instance.targetTexture != null) return;
+            if (_skipHudCamera && IsHudCamera(__instance)) return;
+            if (Mathf.Abs(value.x) < 0.0001f && Mathf.Abs(value.y) < 0.0001f &&
+                Mathf.Abs(value.width - 1f) < 0.0001f && Mathf.Abs(value.height - 1f) < 0.0001f) return;
+            _rectRewrites++;
+            if (_chatty && _rectRewrites <= 20 && _log != null)
+                _log.Msg("camera '" + __instance.name + "' rect " + value + " rewritten to full");
+            value = new Rect(0f, 0f, 1f, 1f);
+        }
+
+        public static void PrefixCameraAspect(Camera __instance, ref float value)
+        {
+            if (!_on || __instance == null || __instance.targetTexture != null) return;
+            if (_skipHudCamera && IsHudCamera(__instance)) return;
+            float want = (float)Screen.width / Mathf.Max(1, Screen.height);
+            if (want < 2f || Mathf.Abs(value - want) < 0.01f) return;
+            _aspectRewrites++;
+            if (_chatty && _aspectRewrites <= 20 && _log != null)
+                _log.Msg(string.Format("camera '{0}' aspect {1:F3} rewritten to {2:F3}", __instance.name, value, want));
+            value = want;
         }
 
         public static void SetResolutionPrefix(ref int width, ref int height)
@@ -165,6 +259,7 @@ namespace Oc2Ultrawide
             _probes = 0;
             _nextUiCheck = 0f;
             ApplyResolution();
+            try { ApplyVisualExtras(); } catch (Exception e) { LoggerInstance.Warning("visual extras failed: " + e.Message); }
         }
 
         // ---- hover icons (AYCE 3.13.0: canvas stretch for shape, root shift for placement) ----
@@ -191,6 +286,8 @@ namespace Oc2Ultrawide
             }
             LoggerInstance.Msg(string.Format("HoverIconUIController {0}, m_followTransform {1}, m_followOffset {2}, GetScreenPos {3}",
                 _ctlType != null, _fFollowTransform != null, _fFollowOffset != null, _mGetScreenPos != null));
+            ResolveLetterbox();
+            LoggerInstance.Msg(string.Format("FixedAspectRatioLetterbox {0}, bar fields {1}", _lbType != null, _lbBars != null ? _lbBars.Length : 0));
         }
 
         private static void FindHoverCanvases()
@@ -219,6 +316,65 @@ namespace Oc2Ultrawide
         public override void OnLateUpdate()
         {
             if (!_hoverHooked) FixHoverIcons();
+            HideLetterbox();
+        }
+
+        // ---- 1.2.0: the game's FixedAspectRatioLetterbox draws black bars (m_left/m_right/m_top/m_bottom)
+        // around a 16:9 box on top of the widened picture. Hide them every frame; no game-method hooks. ----
+
+        private static bool _letterboxOn = true;
+        private static Type _lbType;
+        private static FieldInfo[] _lbBars;
+        private static UnityEngine.Object[] _letterboxes = new UnityEngine.Object[0];
+        private static int _barsHidden;
+
+        private static void ResolveLetterbox()
+        {
+            const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            _lbType = AccessTools.TypeByName("FixedAspectRatioLetterbox");
+            if (_lbType == null) return;
+            _lbBars = new[] { "m_left", "m_right", "m_top", "m_bottom" }
+                .Select(n => _lbType.GetField(n, all)).Where(f => f != null).ToArray();
+        }
+
+        private static void FindLetterboxes()
+        {
+            if (_lbType == null) return;
+            _letterboxes = UnityEngine.Object.FindObjectsOfType(_lbType) ?? new UnityEngine.Object[0];
+        }
+
+        private static GameObject BarObject(object v)
+        {
+            var go = v as GameObject;
+            if (go != null) return go;
+            var co = v as Component;
+            return co != null ? co.gameObject : null;
+        }
+
+        private static void HideLetterbox()
+        {
+            if (!_on || !_letterboxOn || _lbBars == null) return;
+            try
+            {
+                foreach (var lb in _letterboxes)
+                {
+                    if (lb == null) continue;
+                    foreach (var f in _lbBars)
+                    {
+                        var go = BarObject(f.GetValue(lb));
+                        if (go == null || !go.activeSelf) continue;
+                        go.SetActive(false);
+                        _barsHidden++;
+                        if (_chatty && _barsHidden <= 12 && _log != null)
+                            _log.Msg("letterbox bar '" + go.name + "' (" + f.Name + ", " + f.FieldType.Name + ") hidden");
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                _letterboxOn = false;
+                if (_log != null) _log.Warning("letterbox hide disabled: " + e.GetType().Name + ": " + e.Message);
+            }
         }
 
         private static void FixHoverIcons()
@@ -394,12 +550,15 @@ namespace Oc2Ultrawide
             if (now >= _nextUiCheck)
             {
                 _nextUiCheck = now + 1f;
+                try { FindLetterboxes(); }
+                catch (Exception e) { LoggerInstance.Warning("letterbox lookup failed: " + e.Message); }
                 try { FindHoverCanvases(); }
                 catch (Exception e) { LoggerInstance.Warning("hover canvas lookup failed: " + e.Message); }
             }
 
-            if (now > _sweepUntil || now < _nextSweep) return;
-            _nextSweep = now + 0.25f;
+            // 4 Hz for 8 s after a scene load, then 1 Hz for good (backstop for the setter patches).
+            if (now < _nextSweep) return;
+            _nextSweep = now + (now > _sweepUntil ? 1f : 0.25f);
 
             if (!_dumped)
             {
@@ -479,8 +638,8 @@ namespace Oc2Ultrawide
 
         public override void OnApplicationQuit()
         {
-            LoggerInstance.Msg(string.Format("SetResolution intercepted: {0}, mode changes blocked: {1}, hover canvas stretches: {2}, icon alignments: {3}",
-                _intercepted, _modeBlocked, _hoverFixes, _placed));
+            LoggerInstance.Msg(string.Format("SetResolution intercepted: {0}, mode changes blocked: {1}, hover canvas stretches: {2}, icon alignments: {3}, camera rect rewrites: {4}, aspect rewrites: {5}, letterbox bars hidden: {6}",
+                _intercepted, _modeBlocked, _hoverFixes, _placed, _rectRewrites, _aspectRewrites, _barsHidden));
         }
     }
 }
