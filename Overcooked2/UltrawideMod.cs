@@ -1,0 +1,486 @@
+// Overcooked! 2 port of the AYCE Ultrawide Fix v3.13.0 (fork fiodortretyakov/OvercookedAYCE-Ultrawide-Mod).
+// Same logic and the same preference names; Mono instead of IL2CPP, C# 5 so the Windows csc builds it.
+// Build: .\build.ps1 (csc against the game's Managed\ and MelonLoader\net35\ assemblies).
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using HarmonyLib;
+using MelonLoader;
+using UnityEngine;
+
+[assembly: MelonInfo(typeof(Oc2Ultrawide.UltrawideMod), "OC2 Ultrawide Fix", "1.0.0", "fiodo")]
+[assembly: MelonGame("Team17", "Overcooked2")]
+
+namespace Oc2Ultrawide
+{
+    public class UltrawideMod : MelonMod
+    {
+        private static int _targetW = 5120;
+        private static int _targetH = 1440;
+        private static bool _on = true;
+        private static bool _chatty = true;
+        private static bool _wantBorderless = true;
+        private static bool _skipHudCamera;
+        private static bool _resetAspectOn = true;
+        private static MelonLogger.Instance _log;
+        private static int _intercepted;
+        private static int _modeBlocked;
+
+        private MelonPreferences_Category _cfg;
+        private MelonPreferences_Entry<bool> _enabled;
+        private MelonPreferences_Entry<bool> _borderless;
+        private MelonPreferences_Entry<bool> _forceCameraRect;
+
+        private float _sweepUntil, _nextSweep, _nextGuard, _nextUiCheck;
+        private bool _loggedHudSkip, _dumped;
+
+        public override void OnInitializeMelon()
+        {
+            _cfg = MelonPreferences.CreateCategory("OC2UltrawideFix");
+            _enabled = _cfg.CreateEntry("Enabled", true);
+            var width = _cfg.CreateEntry("TargetWidth", 5120);
+            var height = _cfg.CreateEntry("TargetHeight", 1440);
+            _borderless = _cfg.CreateEntry("UseBorderless", true);
+            _forceCameraRect = _cfg.CreateEntry("ForceCameraRect", true);
+            var verbose = _cfg.CreateEntry("Verbose", true);
+            var skipHud = _cfg.CreateEntry("SkipHudCamera", false);
+            var resetAspect = _cfg.CreateEntry("ResetCameraAspect", true);
+            var fixHover = _cfg.CreateEntry("FixHoverIconAspect", true);
+
+            _log = LoggerInstance;
+            _targetW = width.Value;
+            _targetH = height.Value;
+            _on = _enabled.Value;
+            _chatty = verbose.Value;
+            _wantBorderless = _borderless.Value;
+            _skipHudCamera = skipHud.Value;
+            _resetAspectOn = resetAspect.Value;
+            _hoverOn = fixHover.Value;
+
+            ResolveGameMembers();
+            PatchSetResolution();
+            if (_hoverOn) HookWillRender();
+            ApplyResolution();
+        }
+
+        // ---- resolution interception (preventive, as in AYCE 3.x) ----
+
+        private static HarmonyMethod Pre(string name)
+        {
+            return new HarmonyMethod(typeof(UltrawideMod).GetMethod(name, BindingFlags.Public | BindingFlags.Static));
+        }
+
+        private void PatchSetResolution()
+        {
+            int ok = 0, failed = 0;
+            foreach (var m in typeof(Screen).GetMethods(BindingFlags.Public | BindingFlags.Static).Where(x => x.Name == "SetResolution"))
+            {
+                var ps = m.GetParameters();
+                HarmonyMethod prefix;
+                if (ps.Any(p => p.ParameterType == typeof(FullScreenMode))) prefix = Pre("PrefixMode");
+                else if (ps.Any(p => p.ParameterType == typeof(bool))) prefix = Pre("PrefixBool");
+                else prefix = Pre("SetResolutionPrefix");
+                try
+                {
+                    HarmonyInstance.Patch(m, prefix);
+                    ok++;
+                    if (_chatty) LoggerInstance.Msg("patched " + m + " via " + prefix.method.Name);
+                }
+                catch (Exception e) { failed++; LoggerInstance.Warning("could not patch " + m + ": " + e.Message); }
+            }
+
+            foreach (var pair in new[] { new[] { "set_fullScreen", "PrefixSetFullScreen" }, new[] { "set_fullScreenMode", "PrefixSetFullScreenMode" } })
+            {
+                var m = typeof(Screen).GetMethod(pair[0], BindingFlags.Public | BindingFlags.Static);
+                if (m == null) { LoggerInstance.Warning(pair[0] + " not found"); failed++; continue; }
+                try
+                {
+                    HarmonyInstance.Patch(m, Pre(pair[1]));
+                    ok++;
+                    if (_chatty) LoggerInstance.Msg("patched " + pair[0] + " via " + pair[1]);
+                }
+                catch (Exception e) { failed++; LoggerInstance.Warning("could not patch " + pair[0] + ": " + e.Message); }
+            }
+            LoggerInstance.Msg(string.Format("SetResolution overloads patched: {0} ok, {1} failed. {2}", ok, failed,
+                ok > 0 ? "interception active" : "INTERCEPTION UNAVAILABLE - falling back to correcting after the fact"));
+        }
+
+        public static void SetResolutionPrefix(ref int width, ref int height)
+        {
+            if (!_on || (width == _targetW && height == _targetH)) return;
+            _intercepted++;
+            if (_chatty && _intercepted <= 20 && _log != null)
+                _log.Msg(string.Format("intercepted SetResolution({0}x{1}) -> {2}x{3}", width, height, _targetW, _targetH));
+            width = _targetW;
+            height = _targetH;
+        }
+
+        public static void PrefixMode(ref int width, ref int height, ref FullScreenMode fullscreenMode)
+        {
+            SetResolutionPrefix(ref width, ref height);
+            if (!_on) return;
+            var want = _wantBorderless ? FullScreenMode.FullScreenWindow : FullScreenMode.ExclusiveFullScreen;
+            if (fullscreenMode != want)
+            {
+                if (_chatty && _intercepted <= 20 && _log != null) _log.Msg("  ...and mode " + fullscreenMode + " -> " + want);
+                fullscreenMode = want;
+            }
+        }
+
+        public static void PrefixBool(ref int width, ref int height, ref bool fullscreen)
+        {
+            SetResolutionPrefix(ref width, ref height);
+            if (!_on || fullscreen) return;
+            if (_chatty && _intercepted <= 20 && _log != null) _log.Msg("  ...and fullscreen false -> true");
+            fullscreen = true;
+        }
+
+        public static void PrefixSetFullScreen(ref bool value)
+        {
+            if (!_on || value) return;
+            _modeBlocked++;
+            if (_chatty && _modeBlocked <= 20 && _log != null) _log.Msg("blocked Screen.fullScreen = false");
+            value = true;
+        }
+
+        public static void PrefixSetFullScreenMode(ref FullScreenMode value)
+        {
+            if (!_on) return;
+            var want = _wantBorderless ? FullScreenMode.FullScreenWindow : FullScreenMode.ExclusiveFullScreen;
+            if (value == want) return;
+            _modeBlocked++;
+            if (_chatty && _modeBlocked <= 20 && _log != null) _log.Msg("blocked Screen.fullScreenMode = " + value + " -> " + want);
+            value = want;
+        }
+
+        public override void OnSceneWasLoaded(int buildIndex, string sceneName)
+        {
+            if (!_enabled.Value) return;
+            _sweepUntil = Time.realtimeSinceStartup + 8f;
+            _nextSweep = 0f;
+            _dumped = false;
+            _hoverDumped = false;
+            _probes = 0;
+            _nextUiCheck = 0f;
+            ApplyResolution();
+        }
+
+        // ---- hover icons (AYCE 3.13.0: canvas stretch for shape, root shift for placement) ----
+
+        private static readonly List<Canvas> _hoverCanvases = new List<Canvas>();
+        private static bool _hoverOn = true;
+        private static bool _hoverHooked, _hoverDumped;
+        private static int _hoverFixes, _placed, _probes;
+        private static float _nextProbe;
+
+        private static Type _ctlType;
+        private static FieldInfo _fFollowTransform, _fFollowOffset;
+        private static MethodInfo _mGetScreenPos;
+
+        private void ResolveGameMembers()
+        {
+            const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            _ctlType = AccessTools.TypeByName("HoverIconUIController");
+            if (_ctlType != null)
+            {
+                _fFollowTransform = _ctlType.GetField("m_followTransform", all);
+                _fFollowOffset = _ctlType.GetField("m_followOffset", all);
+                _mGetScreenPos = _ctlType.GetMethod("GetScreenPos", all, null, Type.EmptyTypes, null);
+            }
+            LoggerInstance.Msg(string.Format("HoverIconUIController {0}, m_followTransform {1}, m_followOffset {2}, GetScreenPos {3}",
+                _ctlType != null, _fFollowTransform != null, _fFollowOffset != null, _mGetScreenPos != null));
+        }
+
+        private static void FindHoverCanvases()
+        {
+            _hoverCanvases.Clear();
+            var found = UnityEngine.Object.FindObjectsOfType<Canvas>();
+            if (found == null) return;
+            foreach (var c in found)
+                if (c != null && c.name == "HoverIconCanvas") _hoverCanvases.Add(c);
+        }
+
+        private void HookWillRender()
+        {
+            try
+            {
+                Canvas.willRenderCanvases += FixHoverIcons;
+                _hoverHooked = true;
+                LoggerInstance.Msg("hover-icon fix runs in Canvas.willRenderCanvases");
+            }
+            catch (Exception e)
+            {
+                LoggerInstance.Warning("willRenderCanvases unavailable (" + e.Message + "); hover-icon fix runs in OnLateUpdate");
+            }
+        }
+
+        public override void OnLateUpdate()
+        {
+            if (!_hoverHooked) FixHoverIcons();
+        }
+
+        private static void FixHoverIcons()
+        {
+            if (!_on || !_hoverOn || _hoverCanvases.Count == 0) return;
+            try
+            {
+                foreach (var c in _hoverCanvases)
+                {
+                    if (c == null) continue;
+                    var rts = c.GetComponentsInChildren<RectTransform>(false);
+                    if (rts == null) continue;
+                    if (!_hoverDumped && rts.Length > 3) { _hoverDumped = true; DumpHover(rts); }
+                    var crt = c.GetComponent<RectTransform>();
+                    if (crt == null) continue;
+                    var box = crt.rect;
+                    if (box.width < 1f || box.height < 1f) continue;
+                    float k = ((float)Screen.width / Mathf.Max(1, Screen.height)) / (box.width / box.height);
+                    if (k < 1.02f) continue;
+                    var cs = crt.localScale;
+                    if (Mathf.Abs(cs.x - k * cs.y) >= 0.001f)
+                    {
+                        crt.localScale = new Vector3(k * cs.y, cs.y, cs.z);
+                        _hoverFixes++;
+                        if (_chatty && _hoverFixes <= 5 && _log != null)
+                            _log.Msg(string.Format("HoverIconCanvas {0:F1}x{1:F1} pivot {2} stretched x{3:F3}, localScale {4} -> {5}",
+                                box.width, box.height, crt.pivot, k, cs, crt.localScale));
+                    }
+                    ProbeIcons(c);
+                    AlignIcons(c);
+                }
+            }
+            catch (Exception e)
+            {
+                _hoverOn = false;
+                if (_log != null) _log.Warning("hover-icon fix disabled: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        private static Component[] Controllers(Canvas c)
+        {
+            if (_ctlType == null) return new Component[0];
+            return c.GetComponentsInChildren(_ctlType, false);
+        }
+
+        private static bool FollowPoint(Component ctl, out Transform ft, out Vector3 wp)
+        {
+            ft = null;
+            wp = Vector3.zero;
+            if (_fFollowTransform == null) return false;
+            ft = _fFollowTransform.GetValue(ctl) as Transform;
+            if (ft == null) return false;
+            var off = _fFollowOffset != null ? _fFollowOffset.GetValue(ctl) : null;
+            wp = ft.position + (off is Vector3 ? (Vector3)off : Vector3.zero);
+            return true;
+        }
+
+        // The game places each icon at k * object x from the left edge, k = (16/9) / screen aspect;
+        // the root gets the missing (1 - k) share, absolute, never accumulated.
+        private static void AlignIcons(Canvas c)
+        {
+            var cam = Camera.main;
+            if (cam == null) return;
+            float k = (16f / 9f) / ((float)Screen.width / Mathf.Max(1, Screen.height));
+            if (k > 0.98f) return;
+            foreach (var ctl in Controllers(c))
+            {
+                if (ctl == null) continue;
+                Transform ft; Vector3 wp;
+                if (!FollowPoint(ctl, out ft, out wp)) continue;
+                var sp = cam.WorldToScreenPoint(wp);
+                if (sp.z <= 0f) continue;
+                var t = ctl.transform;
+                float want = (1f - k) * sp.x;
+                float dx = want - t.position.x;
+                if (Mathf.Abs(dx) < 0.5f) continue;
+                t.position = new Vector3(want, t.position.y, t.position.z);
+                _placed++;
+                if (_chatty && _placed <= 8 && _log != null)
+                    _log.Msg(string.Format("align '{0}' on '{1}': object x {2:F0}, root x {3:F0} -> {4:F0} (k {5:F3})",
+                        t.name, ft.name, sp.x, t.position.x - dx, want, k));
+            }
+        }
+
+        // Measurement only: every 2 s, up to 8 times per scene, log what the game asks for and where icons are drawn.
+        private static void ProbeIcons(Canvas c)
+        {
+            float now = Time.realtimeSinceStartup;
+            if (!_chatty || _probes >= 8 || now < _nextProbe || _log == null) return;
+            var ctls = Controllers(c);
+            if (ctls.Length == 0) return;
+            _nextProbe = now + 2f;
+            _probes++;
+            var crt = c.GetComponent<RectTransform>();
+            var corners = new Vector3[4];
+            crt.GetWorldCorners(corners);
+            _log.Msg(string.Format("--- ICON PROBE {0}: canvas '{1}' rect {2} scale {3} corners x {4:F0}..{5:F0}, screen {6}x{7}",
+                _probes, c.name, crt.rect, crt.localScale, corners[0].x, corners[2].x, Screen.width, Screen.height));
+            int n = 0;
+            foreach (var ctl in ctls)
+            {
+                if (ctl == null) continue;
+                if (++n > 8) break;
+                try
+                {
+                    var rt = ctl.GetComponent<RectTransform>();
+                    var wc = new Vector3[4];
+                    rt.GetWorldCorners(wc);
+                    string gsp;
+                    try { gsp = _mGetScreenPos != null ? Convert.ToString(_mGetScreenPos.Invoke(ctl, null)) : "-"; }
+                    catch (Exception e) { gsp = e.GetType().Name; }
+                    Transform ft; Vector3 wp;
+                    bool has = FollowPoint(ctl, out ft, out wp);
+                    var cam = Camera.main;
+                    _log.Msg(string.Format("  icon {0} '{1}' on '{2}': GetScreenPos {3}, drawn centre x {4:F0}, object x {5}",
+                        n, ctl.name, has ? ft.name : "-", gsp, (wc[0].x + wc[2].x) / 2f,
+                        has && cam != null ? cam.WorldToScreenPoint(wp).x.ToString("F0") : "-"));
+                }
+                catch (Exception e) { _log.Warning("  icon " + n + " probe failed: " + e.GetType().Name + ": " + e.Message); }
+            }
+        }
+
+        private static void DumpHover(RectTransform[] rts)
+        {
+            if (_log == null) return;
+            _log.Msg(string.Format("--- HOVER ICON DUMP ({0} transforms, screen {1}x{2})", rts.Length, Screen.width, Screen.height));
+            int n = 0;
+            foreach (var rt in rts)
+            {
+                if (rt == null) continue;
+                if (++n > 40) break;
+                string comps = "";
+                try { foreach (var co in rt.GetComponents<Component>()) if (co != null) comps += co.GetType().Name + " "; } catch { }
+                _log.Msg(string.Format("  '{0}' <- '{1}' size {2:F1}x{3:F1} local {4} lossy {5} [{6}]",
+                    rt.name, rt.parent != null ? rt.parent.name : "-", rt.rect.width, rt.rect.height, rt.localScale, rt.lossyScale, comps.Trim()));
+            }
+        }
+
+        private void DumpCanvases()
+        {
+            var canvases = UnityEngine.Object.FindObjectsOfType<Canvas>();
+            if (canvases == null || canvases.Length == 0) return;
+            LoggerInstance.Msg("--- CANVAS DUMP (" + canvases.Length + " canvases)");
+            foreach (var c in canvases)
+            {
+                if (c == null) continue;
+                string cam = c.worldCamera != null
+                    ? string.Format("{0} rect={1} aspect={2:F3}", c.worldCamera.name, c.worldCamera.rect, c.worldCamera.aspect) : "<none>";
+                var rt = c.GetComponent<RectTransform>();
+                string scale = rt != null ? string.Format(" rect={0}x{1} scale={2}", rt.rect.width, rt.rect.height, rt.localScale) : "";
+                LoggerInstance.Msg(string.Format("  '{0}' mode={1} sortOrder={2} camera={3}{4}", c.name, c.renderMode, c.sortingOrder, cam, scale));
+            }
+        }
+
+        // ---- per-frame guard and camera sweep ----
+
+        public override void OnUpdate()
+        {
+            if (!_enabled.Value) return;
+            var now = Time.realtimeSinceStartup;
+
+            if (now >= _nextGuard)
+            {
+                _nextGuard = now + 1f;
+                int cw, ch;
+                if (TryGetRealSize(out cw, out ch) && (cw != _targetW || ch != _targetH))
+                {
+                    if (_chatty) LoggerInstance.Msg("guard: real window " + cw + "x" + ch + " -> correcting");
+                    ApplyResolution();
+                }
+            }
+
+            if (now >= _nextUiCheck)
+            {
+                _nextUiCheck = now + 1f;
+                try { FindHoverCanvases(); }
+                catch (Exception e) { LoggerInstance.Warning("hover canvas lookup failed: " + e.Message); }
+            }
+
+            if (now > _sweepUntil || now < _nextSweep) return;
+            _nextSweep = now + 0.25f;
+
+            if (!_dumped)
+            {
+                _dumped = true;
+                try { DumpCanvases(); } catch (Exception e) { LoggerInstance.Warning("canvas dump failed: " + e.Message); }
+            }
+            try { FixCameras(); }
+            catch (Exception e) { LoggerInstance.Warning("camera sweep failed: " + e.Message); }
+        }
+
+        private void ApplyResolution()
+        {
+            Screen.SetResolution(_targetW, _targetH, _borderless.Value ? FullScreenMode.FullScreenWindow : FullScreenMode.ExclusiveFullScreen);
+        }
+
+        // A camera that renders only the UI layer (5) is the HUD camera; mask 0 = screen fillers, still widened.
+        private static bool IsHudCamera(Camera cam)
+        {
+            int mask = cam.cullingMask;
+            return mask != 0 && (mask & ~(1 << 5)) == 0;
+        }
+
+        private void FixCameras()
+        {
+            if (!_forceCameraRect.Value) return;
+            var cams = Camera.allCameras;
+            if (cams == null) return;
+            foreach (var cam in cams)
+            {
+                if (cam == null) continue;
+                if (_skipHudCamera && IsHudCamera(cam))
+                {
+                    if (_chatty && !_loggedHudSkip)
+                    {
+                        _loggedHudSkip = true;
+                        LoggerInstance.Msg(string.Format("HUD camera '{0}' (mask 0x{1:x}, rect {2}) left as the game set it", cam.name, cam.cullingMask, cam.rect));
+                    }
+                    continue;
+                }
+                var r = cam.rect;
+                if (Mathf.Abs(r.x) > 0.0001f || Mathf.Abs(r.y) > 0.0001f || Mathf.Abs(r.width - 1f) > 0.0001f || Mathf.Abs(r.height - 1f) > 0.0001f)
+                {
+                    cam.rect = new Rect(0f, 0f, 1f, 1f);
+                    if (_chatty) LoggerInstance.Msg("camera '" + cam.name + "' rect -> full");
+                }
+                if (_resetAspectOn)
+                {
+                    float screenAspect = (float)Screen.width / Mathf.Max(1, Screen.height);
+                    if (Mathf.Abs(cam.aspect - screenAspect) > 0.01f)
+                    {
+                        float was = cam.aspect;
+                        cam.ResetAspect();
+                        if (_chatty) LoggerInstance.Msg(string.Format("camera '{0}' aspect {1:F3} (was pinned) -> screen {2:F3}", cam.name, was, screenAspect));
+                    }
+                }
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")] private static extern IntPtr GetActiveWindow();
+        [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hWnd, out RECT r);
+
+        // Screen.width reports the last REQUESTED size, so the guard measures the real window.
+        private static bool TryGetRealSize(out int width, out int height)
+        {
+            width = height = 0;
+            var hwnd = GetActiveWindow();
+            if (hwnd == IntPtr.Zero) return false;
+            RECT r;
+            if (!GetClientRect(hwnd, out r)) return false;
+            width = r.Right - r.Left;
+            height = r.Bottom - r.Top;
+            return width > 100 && height > 100;
+        }
+
+        public override void OnApplicationQuit()
+        {
+            LoggerInstance.Msg(string.Format("SetResolution intercepted: {0}, mode changes blocked: {1}, hover canvas stretches: {2}, icon alignments: {3}",
+                _intercepted, _modeBlocked, _hoverFixes, _placed));
+        }
+    }
+}
