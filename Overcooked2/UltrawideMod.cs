@@ -10,7 +10,7 @@ using HarmonyLib;
 using MelonLoader;
 using UnityEngine;
 
-[assembly: MelonInfo(typeof(Oc2Ultrawide.UltrawideMod), "OC2 Ultrawide Fix", "1.3.0", "fiodo")]
+[assembly: MelonInfo(typeof(Oc2Ultrawide.UltrawideMod), "OC2 Ultrawide Fix", "1.4.0", "fiodo")]
 [assembly: MelonGame("Team17", "Overcooked2")]
 
 namespace Oc2Ultrawide
@@ -51,6 +51,9 @@ namespace Oc2Ultrawide
             var hideLetterbox = _cfg.CreateEntry("HideLetterbox", true);
             _letterboxOn = hideLetterbox.Value;
             _bestVisuals = _cfg.CreateEntry("BestVisuals", true).Value;
+            // 1.4.0: the AYCE canvas stretch widened every hover icon and its text 2x; off by default now.
+            _stretchHover = _cfg.CreateEntry("StretchHoverIcons", false).Value;
+            _skipIntro = _cfg.CreateEntry("SkipIntro", true).Value;
 
             _log = LoggerInstance;
             _targetW = width.Value;
@@ -395,6 +398,15 @@ namespace Oc2Ultrawide
                     float k = ((float)Screen.width / Mathf.Max(1, Screen.height)) / (box.width / box.height);
                     if (k < 1.02f) continue;
                     var cs = crt.localScale;
+                    if (!_stretchHover)
+                    {
+                        // Keep the canvas uniform (normal text), move each icon over its object instead.
+                        if (Mathf.Abs(cs.x - cs.y) >= 0.001f) crt.localScale = new Vector3(cs.y, cs.y, cs.z);
+                        if (c.renderMode != RenderMode.ScreenSpaceOverlay) continue;
+                        ProbeIcons(c);
+                        CentreIcons(c);
+                        continue;
+                    }
                     if (Mathf.Abs(cs.x - k * cs.y) >= 0.001f)
                     {
                         crt.localScale = new Vector3(k * cs.y, cs.y, cs.z);
@@ -459,6 +471,88 @@ namespace Oc2Ultrawide
             }
         }
 
+        // 1.4.0: unstretched canvas. The game maps the object into the 16:9 box, so the icon lands off its object.
+        // Measure where the icon's visible parts are drawn and shift the root by the difference (absolute, no drift).
+        private static readonly List<CanvasRenderer> _renderers = new List<CanvasRenderer>();
+        private static readonly Vector3[] _corners = new Vector3[4];
+
+        private static bool VisualCentre(Component ctl, out float centre)
+        {
+            centre = 0f;
+            float min = float.MaxValue, max = float.MinValue;
+            ctl.GetComponentsInChildren<CanvasRenderer>(false, _renderers);
+            float limit = Screen.width * 0.5f;
+            foreach (var r in _renderers)
+            {
+                if (r == null || r.cull) continue;
+                var rt = r.transform as RectTransform;
+                if (rt == null) continue;
+                rt.GetWorldCorners(_corners);
+                float w = _corners[2].x - _corners[0].x;
+                if (w < 0.5f || w > limit) continue;
+                if (_corners[0].x < min) min = _corners[0].x;
+                if (_corners[2].x > max) max = _corners[2].x;
+            }
+            if (min > max) return false;
+            centre = (min + max) * 0.5f;
+            return true;
+        }
+
+        private static void CentreIcons(Canvas c)
+        {
+            var cam = Camera.main;
+            if (cam == null) return;
+            foreach (var ctl in Controllers(c))
+            {
+                if (ctl == null) continue;
+                Transform ft; Vector3 wp;
+                if (!FollowPoint(ctl, out ft, out wp)) continue;
+                var sp = cam.WorldToScreenPoint(wp);
+                if (sp.z <= 0f) continue;
+                float centre;
+                if (!VisualCentre(ctl, out centre)) continue;
+                float dx = sp.x - centre;
+                if (Mathf.Abs(dx) < 0.5f) continue;
+                var t = ctl.transform;
+                t.position = new Vector3(t.position.x + dx, t.position.y, t.position.z);
+                _placed++;
+                if (_chatty && _placed <= 8 && _log != null)
+                    _log.Msg(string.Format("centre '{0}' on '{1}': object x {2:F0}, drawn x {3:F0}, root moved {4:F0}",
+                        t.name, ft.name, sp.x, centre, dx));
+            }
+        }
+
+        // ---- 1.4.0: skip the startup idents (Team17 / Ghost Town). The game's IdentScreenFlow plays them through
+        // an Animator; run that Animator fast so its own events load the next scene. No game-method hooks. ----
+
+        private static bool _skipIntro = true;
+        private static bool _stretchHover;
+        private static Type _identType;
+        private static FieldInfo _fIdentAnimator;
+        private bool _introDone, _introSeen;
+
+        private void SkipIntro()
+        {
+            if (_introDone || !_skipIntro || !_on) return;
+            if (Time.realtimeSinceStartup > 90f) { _introDone = true; return; }
+            if (_identType == null)
+            {
+                _identType = AccessTools.TypeByName("IdentScreenFlow");
+                if (_identType == null) { _introDone = true; LoggerInstance.Warning("IdentScreenFlow not found; intro not skipped"); return; }
+                _fIdentAnimator = _identType.GetField("m_animator", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            }
+            var flow = UnityEngine.Object.FindObjectOfType(_identType) as Component;
+            if (flow == null) { if (_introSeen) _introDone = true; return; }
+            _introSeen = true;
+            var anim = (_fIdentAnimator != null ? _fIdentAnimator.GetValue(flow) as Animator : null) ?? flow.GetComponentInChildren<Animator>();
+            if (anim == null) return;
+            if (anim.speed < 20f)
+            {
+                anim.speed = 20f;
+                LoggerInstance.Msg("intro idents sped up 20x ('" + anim.name + "')");
+            }
+        }
+
         // Measurement only: every 2 s, up to 8 times per scene, log what the game asks for and where icons are drawn.
         private static void ProbeIcons(Canvas c)
         {
@@ -489,8 +583,10 @@ namespace Oc2Ultrawide
                     Transform ft; Vector3 wp;
                     bool has = FollowPoint(ctl, out ft, out wp);
                     var cam = Camera.main;
-                    _log.Msg(string.Format("  icon {0} '{1}' on '{2}': GetScreenPos {3}, drawn centre x {4:F0}, object x {5}",
+                    float vc;
+                    _log.Msg(string.Format("  icon {0} '{1}' on '{2}': GetScreenPos {3}, root x {4:F0}, visible centre x {5}, object x {6}",
                         n, ctl.name, has ? ft.name : "-", gsp, (wc[0].x + wc[2].x) / 2f,
+                        VisualCentre(ctl, out vc) ? vc.ToString("F0") : "-",
                         has && cam != null ? cam.WorldToScreenPoint(wp).x.ToString("F0") : "-"));
                 }
                 catch (Exception e) { _log.Warning("  icon " + n + " probe failed: " + e.GetType().Name + ": " + e.Message); }
@@ -535,6 +631,8 @@ namespace Oc2Ultrawide
         {
             if (!_enabled.Value) return;
             var now = Time.realtimeSinceStartup;
+            try { SkipIntro(); }
+            catch (Exception e) { _introDone = true; LoggerInstance.Warning("intro skip failed: " + e.GetType().Name + ": " + e.Message); }
 
             if (now >= _nextGuard)
             {

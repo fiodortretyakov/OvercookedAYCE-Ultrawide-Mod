@@ -9,3 +9,7 @@ that ships with Windows. No .NET SDK or .NET 6 runtime is needed.
 3. Optional: copy `MelonPreferences.cfg` to `UserData\` (category `OC2UltrawideFix`, defaults 5120x1440 borderless).
 
 Log: `MelonLoader\Latest.log`.
+
+Switches added after the port: `HideLetterbox` hides the game's own 16:9 bars, `BestVisuals` locks the highest
+quality level with 16x anisotropic filtering and 8x MSAA, `SkipIntro` runs the startup idents 20x faster, and
+`StretchHoverIcons` (off) brings back the AYCE canvas stretch, which widens hover-icon text in this game.

@@ -10,6 +10,7 @@ New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
 $refs = @(
     "$managed\mscorlib.dll", "$managed\System.dll", "$managed\System.Core.dll",
     "$managed\UnityEngine.dll", "$managed\UnityEngine.CoreModule.dll", "$managed\UnityEngine.UIModule.dll",
+    "$managed\UnityEngine.AnimationModule.dll",
     "$ml\MelonLoader.dll", "$ml\0Harmony.dll"
 ) | ForEach-Object { "/r:$_" }
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /noconfig /nostdlib+ /target:library /optimize+ `
